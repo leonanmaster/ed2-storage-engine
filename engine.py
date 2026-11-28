@@ -5,6 +5,49 @@ import argparse
 import sys
 
 
+UINT64_MAX = (1 << 64) - 1
+UINT32_MAX = (1 << 32) - 1
+
+
+def validate_key(key):
+    """Valida uma chave antes de qualquer operação ou conversão binária."""
+    if isinstance(key, bool) or not isinstance(key, int):
+        raise ValueError("A chave deve ser um inteiro entre 0 e 18446744073709551615.")
+    if key < 0 or key > UINT64_MAX:
+        raise ValueError("A chave deve estar entre 0 e 18446744073709551615.")
+
+
+def validate_operation(operacao):
+    """Valida a estrutura e os tipos de uma operação JSON."""
+    if not isinstance(operacao, dict):
+        raise ValueError("Operação inválida: era esperado um objeto JSON.")
+
+    if "id" not in operacao:
+        raise ValueError("Operação inválida: campo 'id' é obrigatório.")
+
+    operacao_nome = operacao.get("op")
+    if operacao_nome not in {"put", "get", "delete"}:
+        raise ValueError("Operação desconhecida. Use 'put', 'get' ou 'delete'.")
+
+    if "key" not in operacao:
+        raise ValueError("Operação inválida: campo 'key' é obrigatório.")
+
+    validate_key(operacao["key"])
+
+    if operacao_nome == "put":
+        if "value" not in operacao:
+            raise ValueError("Operação put inválida: campo 'value' é obrigatório.")
+        valor = operacao["value"]
+        if not isinstance(valor, str):
+            raise ValueError("O valor da operação put deve ser uma string.")
+        try:
+            tamanho_valor = len(valor.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ValueError("O valor contém caracteres UTF-8 inválidos.")
+        if tamanho_valor > UINT32_MAX:
+            raise ValueError("O tamanho do valor excede o limite de uint32.")
+
+
 def verify_database(data_dir):
     """Varre o arquivo heap.db e gera um relatório de integridade estrutural."""
     caminho = Path(data_dir)
@@ -109,6 +152,110 @@ def print_verify_report(relatorio):
         print("Nenhum problema estrutural detectado.")
 
 
+def execute_workload(data_dir, input_path, output_path):
+    """Executa um workload validando entradas antes de empacotar dados."""
+    indice = {}
+    pasta_dados = Path(data_dir)
+    arquivo_banco = pasta_dados / "heap.db"
+
+    if arquivo_banco.exists():
+        with open(arquivo_banco, "rb") as f_banco:
+            while True:
+                offset = f_banco.tell()
+                cabecalho = f_banco.read(12)
+                if not cabecalho:
+                    break
+                if len(cabecalho) < 12:
+                    raise ValueError("Arquivo heap.db contém um cabeçalho truncado.")
+                try:
+                    chave, tamanho_valor = struct.unpack(">QI", cabecalho)
+                except struct.error as exc:
+                    raise ValueError(f"Cabeçalho inválido no heap.db: {exc}")
+
+                valor_bytes = f_banco.read(tamanho_valor)
+                if len(valor_bytes) != tamanho_valor:
+                    raise ValueError("Arquivo heap.db contém um valor truncado.")
+                try:
+                    valor = valor_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ValueError("Arquivo heap.db contém um payload inválido.")
+
+                if valor == "__TOMBSTONE__":
+                    indice.pop(chave, None)
+                else:
+                    indice[chave] = offset
+
+    with open(input_path, "r", encoding="utf-8") as arquivo_entrada, \
+            open(output_path, "w", encoding="utf-8") as arquivo_saida:
+        for numero_linha, linha in enumerate(arquivo_entrada, start=1):
+            try:
+                operacao = json.loads(linha)
+            except json.JSONDecodeError:
+                resposta = {
+                    "id": None,
+                    "status": "error",
+                    "error": f"JSON inválido na linha {numero_linha}.",
+                }
+                arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
+                continue
+
+            id_op = operacao.get("id") if isinstance(operacao, dict) else None
+
+            try:
+                validate_operation(operacao)
+            except ValueError as exc:
+                resposta = {"id": id_op, "status": "error", "error": str(exc)}
+                arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
+                continue
+
+            operacao_nome = operacao["op"]
+            chave = operacao["key"]
+
+            if operacao_nome == "put":
+                valor_bytes = operacao["value"].encode("utf-8")
+                tamanho_valor = len(valor_bytes)
+                cabecalho = struct.pack(">QI", chave, tamanho_valor)
+                registro_completo = cabecalho + valor_bytes
+
+                with open(arquivo_banco, "ab") as f_banco:
+                    offset = f_banco.tell()
+                    f_banco.write(registro_completo)
+                    indice[chave] = offset
+
+                resposta = {"id": id_op, "status": "ok"}
+
+            elif operacao_nome == "get":
+                if chave not in indice:
+                    resposta = {"id": id_op, "status": "not_found"}
+                else:
+                    offset = indice[chave]
+                    with open(arquivo_banco, "rb") as f_banco:
+                        f_banco.seek(offset)
+                        cabecalho = f_banco.read(12)
+                        try:
+                            _, tamanho_valor = struct.unpack(">QI", cabecalho)
+                            valor_bytes = f_banco.read(tamanho_valor)
+                            valor = valor_bytes.decode("utf-8")
+                        except (struct.error, UnicodeDecodeError):
+                            resposta = {"id": id_op, "status": "error", "error": "Falha ao ler o valor persistido."}
+                            arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
+                            continue
+                    resposta = {"id": id_op, "status": "ok", "value": valor}
+
+            else:
+                if chave not in indice:
+                    resposta = {"id": id_op, "status": "not_found"}
+                else:
+                    del indice[chave]
+                    tombstone_bytes = "__TOMBSTONE__".encode("utf-8")
+                    cabecalho = struct.pack(">QI", chave, len(tombstone_bytes))
+                    with open(arquivo_banco, "ab") as f_banco:
+                        f_banco.write(cabecalho + tombstone_bytes)
+                    resposta = {"id": id_op, "status": "ok"}
+
+            arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
+
+
 def main():
     # Cria o analisador principal
     parser = argparse.ArgumentParser(description="ED2 - Persistent Storage Engine")
@@ -148,109 +295,13 @@ def main():
     elif args.command == "run":
         print(f"[DEBUG] Rodando workload de {args.input} e escrevendo em {args.output}")
 
-        indice = {} # dicionario q funciona como um mapa de heap.db na memoria ram 
-
         pasta_dados = Path(args.data_dir)
-        arquivo_banco = pasta_dados / "heap.db"
-
-        if arquivo_banco.exists():
-            print("[DEBUG] Recuperando dados do disco...")
-            with open(arquivo_banco, "rb") as f_banco:
-                while True:
-
-                    offset = f_banco.tell()
-                    cabecalho = f_banco.read(12)
-
-                    if not cabecalho:
-                        break
-
-                    chave, tamanho_valor = struct.unpack(">QI", cabecalho)
-                    valor_bytes = f_banco.read(tamanho_valor)
-                    valor = valor_bytes.decode("utf-8")
-
-                    if valor == "__TOMBSTONE__":
-                        indice.pop(chave, None)
-                    else:
-                        indice[chave] = offset
-                        
-
-        with open(args.input, "r", encoding= "utf-8") as arquivo_entrada, \
-        open(args.output, "w", encoding= "utf-8") as arquivo_saida:
-
-            for linha in arquivo_entrada:
-
-                operacao = json.loads(linha) # lendo do json
-                id_op = operacao["id"]
-
-                if operacao["op"] == "put":
-                    chave = operacao["key"]
-                    valor = operacao["value"]
-
-                    valor_bytes = valor.encode("utf-8")
-                    tamanho_valor = len(valor_bytes)
-
-                    # O método struct.pack(formato, valores) usa caracteres para definir a conversão. Usaremos:
-                    # > : Ordem de bytes Big-Endian (padrão de organização de memória comum em arquivos binários).
-                    # Q : Unsigned long long (representa o uint64 da chave). 8 bytes
-                    # I : Unsigned int (representa os 4 bytes para o tamanho do valor).
-
-                    cabecalho = struct.pack(">QI", chave, tamanho_valor)
-
-                    registro_completo = cabecalho + valor_bytes
-
-                    with open(arquivo_banco, "ab") as f_banco:
-                        offset = f_banco.tell() # pega a posição do cursor no fim do arquivo
-                        f_banco.write(registro_completo)
-                        indice[chave] = offset # salva no dicionario oq foi gravado agr
-
-                    # salvando no arquivo de saida
-                    resposta = {"id": id_op, "status": "ok"}
-                    arquivo_saida.write(json.dumps(resposta) + "\n")
-
-                elif operacao["op"] == "get": 
-                    chave = operacao["key"]
-
-                    if chave not in indice:
-                        resposta = {"id": id_op, "status": "not_found"}
-                        arquivo_saida.write(json.dumps(resposta) + "\n")
-
-                    else:
-                        offset = indice[chave]
-
-                        with open(arquivo_banco, "rb") as f_banco:
-                            f_banco.seek(offset) # move o cursor do arquivo para a posição apontada no dicionario de indices
-                            cabecalho = f_banco.read(12)
-                            _, tamanho_valor = struct.unpack(">QI", cabecalho) # usei o urderscore para o python ignorar o valor da chave lido, uma vez q ja sabemos
-
-                            valor_bytes = f_banco.read(tamanho_valor)
-                            valor = valor_bytes.decode("utf-8")
-
-                        resposta = {"id": id_op, "status": "ok", "value": valor}
-                        arquivo_saida.write(json.dumps(resposta) + "\n")
-
-                elif operacao["op"] == "delete":
-                    chave = operacao["key"]
-
-                    if chave not in indice:
-                        resposta = {"id": id_op, "status": "not_found"}
-                        arquivo_saida.write(json.dumps(resposta) + "\n")
-
-                    else:
-                        del indice[chave]
-
-                        tombstone = "__TOMBSTONE__"
-                        tombstone_bytes = tombstone.encode("utf-8")
-                        tamanho_tomb_bytes = len(tombstone_bytes)
-
-                        cabecalho = struct.pack(">QI", chave, tamanho_tomb_bytes)
-
-                        deletado_completo = cabecalho + tombstone_bytes
-
-                        with open(arquivo_banco, "ab") as f_banco:
-                            f_banco.write(deletado_completo)
-
-                        resposta = {"id": id_op, "status": "ok"}
-                        arquivo_saida.write(json.dumps(resposta) + "\n")
+        pasta_dados.mkdir(parents=True, exist_ok=True)
+        try:
+            execute_workload(args.data_dir, args.input, args.output)
+        except (OSError, ValueError) as exc:
+            print(f"Erro ao executar workload: {exc}", file=sys.stderr)
+            raise SystemExit(1)
 
     elif args.command == "verify":
         relatorio = verify_database(args.data_dir)

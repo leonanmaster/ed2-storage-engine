@@ -16,6 +16,26 @@ O nosso engine escreve os dados sempre no final do arquivo (append-only) para ga
 * Recuperação de Falhas (Recovery): Antes de processar os comandos no 'run', o sistema lê o heap.db inteiro. Reconstrói o índice na RAM com os offsets mais recentes. Se ler um valor "__TOMBSTONE__", apaga a chave da RAM (indice.pop), garantindo a persistência das exclusões.
 * Comando verify: Varre o arquivo `heap.db` em busca de registros truncados, valores inválidos e inconsistências estruturais, produzindo um relatório com status, contagem de registros, tombstones e erros.
 * Comando describe: Exibe uma descrição da engine, sua arquitetura e os autores do projeto.
+* Validação de entradas: Antes de executar cada operação, o `run` valida o JSON, o campo `id`, o campo `op`, a chave `uint64` e o valor da operação `put`.
+
+## ✅ Validação das entradas
+
+O comando `run` utiliza validações antes de empacotar os dados ou gravá-los no `heap.db`:
+
+- A chave deve ser um inteiro entre `0` e `18446744073709551615` (`uint64`).
+- Os tipos `bool`, `float` e `string` não são aceitos como chave.
+- As operações suportadas são `put`, `get` e `delete`.
+- Toda operação deve conter os campos `id` e `key`.
+- A operação `put` deve conter um campo `value` do tipo string.
+- O valor deve caber no limite `uint32` depois da codificação UTF-8.
+- Linhas que não são JSON válido ou possuem campos inválidos são registradas no arquivo de saída com `status: "error"`, sem interromper as linhas seguintes.
+- Operações inválidas não são empacotadas nem gravadas no banco.
+
+Exemplo de resposta para uma entrada inválida:
+
+```json
+{"id": 1, "status": "error", "error": "A chave deve ser um inteiro entre 0 e 18446744073709551615."}
+```
 
 ## 🔎 Verificação de Integridade
 
@@ -113,3 +133,10 @@ echo '{"id": 2, "op": "get", "key": 77}' >> dia2.jsonl
 5. Testar a recuperação de falhas (Recovery):
 python engine.py run --data-dir ./dados --input dia2.jsonl --output resultado_dia2.jsonl
 (O resultado_dia2.jsonl deve mostrar o id 1 como "ok" com o valor, e o id 2 como "not_found").
+
+6. Executar os testes automatizados da validação:
+```bash
+python -m unittest -v test_engine.py
+```
+
+Os testes cobrem os limites da chave `uint64`, tipos inválidos, operação desconhecida, JSON inválido e o fluxo válido de `put`, `get` e `delete`.
