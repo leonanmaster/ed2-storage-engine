@@ -1,9 +1,18 @@
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
-from engine import UINT64_MAX, execute_workload, validate_key, validate_operation
+from engine import (
+    HEADER_FORMAT,
+    HEADER_SIZE,
+    UINT64_MAX,
+    execute_workload,
+    validate_key,
+    validate_operation,
+    verify_database,
+)
 
 
 class KeyValidationTest(unittest.TestCase):
@@ -27,9 +36,68 @@ class KeyValidationTest(unittest.TestCase):
 
 
 class OperationValidationTest(unittest.TestCase):
+    def test_creates_data_directory_and_database_if_missing(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            pasta_dados = base / "dados" / "engine"
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                json.dumps({"id": 1, "op": "put", "key": 42, "value": "ok"}) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(pasta_dados, entrada, saida)
+
+            self.assertTrue((pasta_dados / "heap.db").is_file())
+            resposta = json.loads(saida.read_text(encoding="utf-8").strip())
+            self.assertEqual(resposta, {"id": 1, "status": "ok"})
+
     def test_rejects_unknown_operation(self):
         with self.assertRaisesRegex(ValueError, "Operação desconhecida"):
             validate_operation({"id": 1, "op": "update", "key": 1})
+
+    def test_verify_operation_does_not_require_key(self):
+        validate_operation({"id": 1, "op": "verify"})
+
+    def test_workload_verify_reports_flushed_records(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 42, "value": "ok"}),
+                    json.dumps({"id": 2, "op": "verify"}),
+                    json.dumps({"id": 3, "op": "delete", "key": 42}),
+                    json.dumps({"id": 4, "op": "verify"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                respostas[1],
+                {
+                    "id": 2,
+                    "status": "ok",
+                    "records": 1,
+                    "valid_records": 1,
+                    "tombstones": 0,
+                },
+            )
+            self.assertEqual(
+                respostas[3],
+                {
+                    "id": 4,
+                    "status": "ok",
+                    "records": 2,
+                    "valid_records": 1,
+                    "tombstones": 1,
+                },
+            )
 
     def test_rejects_invalid_json_value_from_workload(self):
         with tempfile.TemporaryDirectory() as diretorio:
@@ -65,6 +133,147 @@ class OperationValidationTest(unittest.TestCase):
             self.assertEqual(respostas[1]["status"], "ok")
             self.assertEqual(respostas[1]["value"], "ok")
             self.assertEqual(respostas[2]["status"], "ok")
+
+    def test_persistence_across_workload_executions_with_update_and_delete(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 42, "value": "original"}),
+                    json.dumps({"id": 2, "op": "put", "key": 42, "value": "atualizado"}),
+                    json.dumps({"id": 3, "op": "put", "key": 99, "value": "remover"}),
+                    json.dumps({"id": 4, "op": "delete", "key": 99}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 5, "op": "get", "key": 42}),
+                    json.dumps({"id": 6, "op": "get", "key": 99}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                respostas,
+                [
+                    {"id": 5, "status": "ok", "value": "atualizado"},
+                    {"id": 6, "status": "not_found"},
+                ],
+            )
+
+    def test_reinserts_key_after_delete(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 42, "value": "antigo"}),
+                    json.dumps({"id": 2, "op": "delete", "key": 42}),
+                    json.dumps({"id": 3, "op": "put", "key": 42, "value": "novo"}),
+                    json.dumps({"id": 4, "op": "get", "key": 42}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(respostas[3], {"id": 4, "status": "ok", "value": "novo"})
+
+    def test_binary_tombstone_preserves_matching_user_value_across_runs(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            valor = "__TOMBSTONE__"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 42, "value": valor}),
+                    json.dumps({"id": 2, "op": "put", "key": 99, "value": "remover"}),
+                    json.dumps({"id": 3, "op": "delete", "key": 99}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            registros = (base / "heap.db").read_bytes()
+            is_deleted, chave, tamanho_valor = struct.unpack(
+                HEADER_FORMAT, registros[:HEADER_SIZE]
+            )
+            self.assertEqual((is_deleted, chave, tamanho_valor), (0, 42, len(valor)))
+            offset_tombstone = HEADER_SIZE + len(valor.encode("utf-8"))
+            is_deleted, chave, tamanho_valor = struct.unpack(
+                HEADER_FORMAT,
+                registros[offset_tombstone:offset_tombstone + HEADER_SIZE],
+            )
+            self.assertEqual((is_deleted, chave, tamanho_valor), (0, 99, len("remover")))
+            offset_tombstone += HEADER_SIZE + len("remover")
+            self.assertEqual(
+                struct.unpack(
+                    HEADER_FORMAT,
+                    registros[offset_tombstone:offset_tombstone + HEADER_SIZE],
+                ),
+                (1, 99, 0),
+            )
+            self.assertEqual(verify_database(base)["tombstones"], 1)
+
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 4, "op": "get", "key": 42}),
+                    json.dumps({"id": 5, "op": "get", "key": 99}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(respostas[0], {"id": 4, "status": "ok", "value": valor})
+            self.assertEqual(respostas[1], {"id": 5, "status": "not_found"})
+
+    def test_verify_jsonl_detects_truncated_record(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 42, "value": "valor"}),
+                    json.dumps({"id": 2, "op": "verify"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            resposta = json.loads(saida.read_text(encoding="utf-8").splitlines()[1])
+            self.assertEqual(resposta["status"], "ok")
+
+            arquivo_banco = base / "heap.db"
+            arquivo_banco.write_bytes(arquivo_banco.read_bytes()[:-1])
+            relatorio = verify_database(base)
+
+            self.assertEqual(relatorio["status"], "error")
+            self.assertTrue(any("truncado" in erro for erro in relatorio["errors"]))
+
+    def test_verify_rejects_tombstone_with_payload(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            (base / "heap.db").write_bytes(struct.pack(HEADER_FORMAT, 1, 42, 1) + b"x")
+
+            relatorio = verify_database(base)
+
+            self.assertEqual(relatorio["status"], "error")
+            self.assertTrue(any("tombstone com payload" in erro for erro in relatorio["errors"]))
 
 
 if __name__ == "__main__":
