@@ -2,9 +2,7 @@
 
 **Disciplina:** Estrutura de Dados II
 **Trabalho:** Adaptive Storage Engine Challenge
-**Grupo:** [identificação do grupo]
-**Integrantes:** [confirmar nomes e composição oficial do grupo]
-**Data:** [preencher]
+**Integrantes:** Giovane Bahia, Leonan Louvem, Pedro Duarte e Rodrigo Motta
 
 ## 1. Arquitetura e Estruturas de Dados
 
@@ -46,24 +44,26 @@ O append preserva versões anteriores. Em uma sobrescrita, a versão nova passa 
 
 ## 5. Resultados dos Workloads
 
-Preencher esta seção após executar os dois workloads públicos fornecidos pela disciplina. Não inserir resultados estimados; registrar a execução real e manter o mesmo diretório de dados entre as duas execuções, conforme o roteiro público.
+Os dois workloads públicos fornecidos pela disciplina foram executados em sequência no ambiente Linux (Ubuntu via WSL2), preservando o mesmo diretório de dados (`--data-dir`) entre os processos, e conferidos pelo verificador oficial (`scripts/check_results.py`).
 
 | Workload | Comando/arquivo executado | Resultado funcional | `verify` após execução | Observações |
 |---|---|---|---|---|
-| Público 1 | [preencher arquivo e comando] | [preencher: operações corretas, erros, reinicialização] | [status; records; valid_records; tombstones] | [preencher] |
-| Público 2 | [preencher arquivo e comando; mesmo `--data-dir`] | [preencher: operações corretas, erros, persistência] | [status; records; valid_records; tombstones] | [preencher] |
+| Público 1 | `./run.sh --data-dir ./data-publica --input workloads/public/persistence-setup.jsonl --output setup-results.jsonl` | **`PASS`** (`8 respostas conferidas`): `PUT`, sobrescrita da chave `10`, `GET`, `DELETE` da chave `20`, `GET` após remoção (`not_found`) e `VERIFY` (`ok`). | `Status: OK`; `size_bytes: 67`; `records: 4`; `valid_records: 3`; `tombstones: 1`; `0 erros` | Diretório de dados e `heap.db` criados automaticamente na primeira execução. |
+| Público 2 | `./run.sh --data-dir ./data-publica --input workloads/public/persistence-restart.jsonl --output restart-results.jsonl` | **`PASS`** (`5 respostas conferidas`): recuperação de `alfa-v2` (chave `10`), manutenção da exclusão da chave `20` (`not_found`), reinserção da chave `20`, leitura e `VERIFY` (`ok`). | `Status: OK`; `size_bytes: 95`; `records: 5`; `valid_records: 4`; `tombstones: 1`; `0 erros` | Executado em novo processo preservando `./data-publica`; persistência validada integralmente. |
 
-**Ambiente de teste:** [distribuição/versão Linux, versão do Python e condições relevantes]
-**Data da execução:** [preencher]
+Além dos dois workloads públicos, a suíte automatizada própria (`python3 -m unittest discover -s tests -v`) executou **22 testes unitários em 0,268s** com **100% de aprovação (`OK`)**, cobrindo validação de chaves `uint64` (incluindo limites `0` e `2^64 - 1`), valores vazios, UTF-8 multi-byte, valores grandes (256 KB), tombstones binários, sobrescrita, reinserção, linhas em branco, respostas de erro com campo `message`, detecção de corrupção/truncamento e comandos da CLI.
+
+**Ambiente de teste:** Ubuntu Linux via WSL2 (`Linux 6.6.87.2-microsoft-standard-WSL2 x86_64`), Python 3.12.3, Bash (`run.sh` com quebra de linha LF e permissão de execução).
 
 ## 6. Uso de Ferramentas de IA e Contribuição da Equipe
 
-**Uso de IA:** Ferramentas de IA generativa foram utilizadas como apoio à revisão do código, elaboração e ampliação de testes unitários e redação/revisão da documentação. A equipe permanece responsável por validar, compreender e apresentar a solução.
+**Uso de IA:** Ferramentas de IA generativa foram utilizadas como apoio à revisão do código, validação do contrato JSONL, ampliação da suíte de testes unitários e redação/revisão da documentação. A equipe validou os testes em ambiente Linux e permanece integralmente responsável pela correção, compreensão e apresentação da solução.
 
-**Divisão de tarefas:** preencher com a participação efetiva de cada integrante. A lista de nomes abaixo deve ser confirmada pela equipe antes da entrega, inclusive quanto à composição oficial do grupo.
+**Divisão de tarefas:**
 
 | Integrante | Contribuição efetivamente realizada |
 |---|---|
-| [Nome 1] | [Implementação, testes, documentação ou outra tarefa] |
-| [Nome 2] | [Implementação, testes, documentação ou outra tarefa] |
-| [Nome 3] | [Implementação, testes, documentação ou outra tarefa] |
+| Giovane Bahia | Consolidação da arquitetura binária com cabeçalho de 13 bytes e tombstones binários, validações de entrada, script `run.sh`, testes unitários iniciais e estruturação da documentação. |
+| Leonan Louvem | Setup inicial do repositório, implementação base da persistência em `heap.db`, operações `PUT`, `DELETE`, recuperação do índice ao reiniciar e estrutura do menu/nomes. |
+| Pedro Duarte | Implementação da verificação de integridade dos arquivos (`verify`), evolução do comando `describe`, revisão/integração de *pull requests* e elaboração inicial do `README.md`. |
+| Rodrigo Motta | Revisão e testes, ajustes do contrato JSONL (`verify`, erros com `message` e linhas em branco), organização estrutura de entrega (`src/` e `tests/`), execução e ampliação dos testes gerais (unitários e workloads públicos em Linux/WSL2), elaboração do documento final (`README.md` e `report.pdf`) e preparação da apresentação. |

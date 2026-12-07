@@ -208,16 +208,21 @@ def execute_workload(data_dir, input_path, output_path):
             else:
                 indice[chave] = offset
 
+        caminho_saida = Path(output_path)
+        caminho_saida.parent.mkdir(parents=True, exist_ok=True)
+
         with open(input_path, "r", encoding="utf-8") as arquivo_entrada, \
-                open(output_path, "w", encoding="utf-8") as arquivo_saida:
+                open(caminho_saida, "w", encoding="utf-8") as arquivo_saida:
             for numero_linha, linha in enumerate(arquivo_entrada, start=1):
+                if not linha.strip():
+                    continue
                 try:
                     operacao = json.loads(linha)
                 except json.JSONDecodeError:
                     resposta = {
                         "id": None,
                         "status": "error",
-                        "error": f"JSON inválido na linha {numero_linha}.",
+                        "message": f"JSON inválido na linha {numero_linha}.",
                     }
                     arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
                     continue
@@ -227,7 +232,7 @@ def execute_workload(data_dir, input_path, output_path):
                 try:
                     validate_operation(operacao)
                 except ValueError as exc:
-                    resposta = {"id": id_op, "status": "error", "error": str(exc)}
+                    resposta = {"id": id_op, "status": "error", "message": str(exc)}
                     arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
                     continue
 
@@ -236,15 +241,19 @@ def execute_workload(data_dir, input_path, output_path):
                 if operacao_nome == "verify":
                     f_banco.flush()
                     relatorio = verify_database(data_dir)
-                    resposta = {
-                        "id": id_op,
-                        "status": relatorio["status"],
-                        "records": relatorio["records"],
-                        "valid_records": relatorio["valid_records"],
-                        "tombstones": relatorio["tombstones"],
-                    }
-                    if relatorio["status"] == "error":
-                        resposta["errors"] = relatorio["errors"]
+                    if relatorio["status"] == "ok":
+                        resposta = {"id": id_op, "status": "ok"}
+                    else:
+                        mensagem = (
+                            "; ".join(relatorio["errors"])
+                            if relatorio["errors"]
+                            else "Falha na verificação de integridade."
+                        )
+                        resposta = {
+                            "id": id_op,
+                            "status": "error",
+                            "message": mensagem,
+                        }
 
                 elif operacao_nome == "put":
                     chave = operacao["key"]
@@ -276,7 +285,7 @@ def execute_workload(data_dir, input_path, output_path):
                                 raise ValueError("O valor persistido está truncado.")
                             valor = valor_bytes.decode("utf-8")
                         except (struct.error, UnicodeDecodeError, ValueError):
-                            resposta = {"id": id_op, "status": "error", "error": "Falha ao ler o valor persistido."}
+                            resposta = {"id": id_op, "status": "error", "message": "Falha ao ler o valor persistido."}
                             arquivo_saida.write(json.dumps(resposta, ensure_ascii=False) + "\n")
                             continue
                         resposta = {"id": id_op, "status": "ok", "value": valor}
@@ -350,7 +359,7 @@ def main():
         print("=== ED2 Storage Engine ===")
         print("Tipo: Arquivo Heap com índice em memória")
         print("Objetivo: persistência de chave/valor com append-only log")
-        print("Operações suportadas: put, get, delete")
+        print("Operações suportadas: put, get, delete, verify")
         print("Recuperação: reconstrói o índice a partir de heap.db")
         print("Persistência: grava registros em disco em formato binário")
         print("Integridade: suporte a tombstones para exclusões")

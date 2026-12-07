@@ -1,8 +1,14 @@
 import json
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parent.parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 from engine import (
     HEADER_FORMAT,
@@ -78,26 +84,14 @@ class OperationValidationTest(unittest.TestCase):
             execute_workload(base, entrada, saida)
 
             respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(
-                respostas[1],
-                {
-                    "id": 2,
-                    "status": "ok",
-                    "records": 1,
-                    "valid_records": 1,
-                    "tombstones": 0,
-                },
-            )
-            self.assertEqual(
-                respostas[3],
-                {
-                    "id": 4,
-                    "status": "ok",
-                    "records": 2,
-                    "valid_records": 1,
-                    "tombstones": 1,
-                },
-            )
+            self.assertEqual(respostas[1], {"id": 2, "status": "ok"})
+            self.assertEqual(respostas[3], {"id": 4, "status": "ok"})
+
+            relatorio = verify_database(base)
+            self.assertEqual(relatorio["status"], "ok")
+            self.assertEqual(relatorio["records"], 2)
+            self.assertEqual(relatorio["valid_records"], 1)
+            self.assertEqual(relatorio["tombstones"], 1)
 
     def test_rejects_invalid_json_value_from_workload(self):
         with tempfile.TemporaryDirectory() as diretorio:
@@ -110,7 +104,7 @@ class OperationValidationTest(unittest.TestCase):
 
             resposta = json.loads(saida.read_text(encoding="utf-8").strip())
             self.assertEqual(resposta["status"], "error")
-            self.assertIn("JSON inválido", resposta["error"])
+            self.assertIn("JSON inválido", resposta["message"])
 
     def test_valid_put_get_delete_workload(self):
         with tempfile.TemporaryDirectory() as diretorio:
@@ -274,6 +268,235 @@ class OperationValidationTest(unittest.TestCase):
 
             self.assertEqual(relatorio["status"], "error")
             self.assertTrue(any("tombstone com payload" in erro for erro in relatorio["errors"]))
+
+    def test_ignores_blank_lines_in_workload(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n"
+                + json.dumps({"id": 1, "op": "put", "key": 7, "value": "x"})
+                + "\n   \n"
+                + json.dumps({"id": 2, "op": "get", "key": 7})
+                + "\n\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                respostas,
+                [
+                    {"id": 1, "status": "ok"},
+                    {"id": 2, "status": "ok", "value": "x"},
+                ],
+            )
+
+    def test_creates_output_parent_directory_if_missing(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "subpasta" / "resultados" / "saida.jsonl"
+            entrada.write_text(
+                json.dumps({"id": 1, "op": "put", "key": 1, "value": "ok"}) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base / "dados", entrada, saida)
+
+            self.assertTrue(saida.is_file())
+            self.assertEqual(
+                json.loads(saida.read_text(encoding="utf-8").strip()),
+                {"id": 1, "status": "ok"},
+            )
+
+    def test_error_responses_use_message_field(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": -5, "value": "x"}),
+                    json.dumps({"id": 2, "op": "invalida", "key": 1}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            for resposta in respostas:
+                self.assertEqual(resposta["status"], "error")
+                self.assertIn("message", resposta)
+                self.assertIsInstance(resposta["message"], str)
+                self.assertNotIn("error", resposta)
+
+    def test_variable_size_and_utf8_multibyte_values_persist_across_runs(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            valor_vazio = ""
+            valor_utf8 = "olá, ação, café 🚀 日本語"
+            valor_grande = "A" * (256 * 1024)
+
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 1, "value": valor_vazio}),
+                    json.dumps({"id": 2, "op": "put", "key": 2, "value": valor_utf8}, ensure_ascii=False),
+                    json.dumps({"id": 3, "op": "put", "key": 3, "value": valor_grande}),
+                    json.dumps({"id": 4, "op": "verify"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            execute_workload(base, entrada, saida)
+
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 5, "op": "get", "key": 1}),
+                    json.dumps({"id": 6, "op": "get", "key": 2}),
+                    json.dumps({"id": 7, "op": "get", "key": 3}),
+                    json.dumps({"id": 8, "op": "verify"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(respostas[0], {"id": 5, "status": "ok", "value": valor_vazio})
+            self.assertEqual(respostas[1], {"id": 6, "status": "ok", "value": valor_utf8})
+            self.assertEqual(respostas[2], {"id": 7, "status": "ok", "value": valor_grande})
+            self.assertEqual(respostas[3], {"id": 8, "status": "ok"})
+
+    def test_uint64_boundary_keys_persist_across_runs(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 0, "value": "minimo"}),
+                    json.dumps({"id": 2, "op": "put", "key": UINT64_MAX, "value": "maximo"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            execute_workload(base, entrada, saida)
+
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 3, "op": "get", "key": 0}),
+                    json.dumps({"id": 4, "op": "get", "key": UINT64_MAX}),
+                    json.dumps({"id": 5, "op": "delete", "key": UINT64_MAX}),
+                    json.dumps({"id": 6, "op": "get", "key": UINT64_MAX}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                respostas,
+                [
+                    {"id": 3, "status": "ok", "value": "minimo"},
+                    {"id": 4, "status": "ok", "value": "maximo"},
+                    {"id": 5, "status": "ok"},
+                    {"id": 6, "status": "not_found"},
+                ],
+            )
+
+    def test_delete_missing_and_repeated_delete_return_not_found(self):
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            entrada = base / "entrada.jsonl"
+            saida = base / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "delete", "key": 999}),
+                    json.dumps({"id": 2, "op": "put", "key": 10, "value": "v1"}),
+                    json.dumps({"id": 3, "op": "delete", "key": 10}),
+                    json.dumps({"id": 4, "op": "delete", "key": 10}),
+                    json.dumps({"id": 5, "op": "verify"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            execute_workload(base, entrada, saida)
+
+            respostas = [json.loads(linha) for linha in saida.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                respostas,
+                [
+                    {"id": 1, "status": "not_found"},
+                    {"id": 2, "status": "ok"},
+                    {"id": 3, "status": "ok"},
+                    {"id": 4, "status": "not_found"},
+                    {"id": 5, "status": "ok"},
+                ],
+            )
+
+    def test_cli_init_run_verify_and_describe(self):
+        script = SRC_DIR / "engine.py"
+        with tempfile.TemporaryDirectory() as diretorio:
+            base = Path(diretorio)
+            pasta_dados = base / "dados"
+            entrada = base / "entrada.jsonl"
+            saida = base / "out" / "saida.jsonl"
+            entrada.write_text(
+                "\n".join([
+                    json.dumps({"id": 1, "op": "put", "key": 5, "value": "cli"}),
+                    json.dumps({"id": 2, "op": "get", "key": 5}),
+                    json.dumps({"id": 3, "op": "verify"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            r_init = subprocess.run(
+                [sys.executable, str(script), "init", "--data-dir", str(pasta_dados)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_init.returncode, 0)
+            self.assertTrue((pasta_dados / "heap.db").is_file())
+
+            r_run = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "run",
+                    "--data-dir",
+                    str(pasta_dados),
+                    "--input",
+                    str(entrada),
+                    "--output",
+                    str(saida),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_run.returncode, 0)
+
+            r_verify = subprocess.run(
+                [sys.executable, str(script), "verify", "--data-dir", str(pasta_dados)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_verify.returncode, 0)
+            self.assertIn("Status: OK", r_verify.stdout)
+
+            r_describe = subprocess.run(
+                [sys.executable, str(script), "describe"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_describe.returncode, 0)
+            self.assertIn("verify", r_describe.stdout)
 
 
 if __name__ == "__main__":
